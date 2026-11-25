@@ -128,7 +128,42 @@ class LatentGoalReward:
             overhead_dim=self.overhead_dim)
 
 
+@torch.no_grad()
+def latent_smoothness_reward(rollout_output, info_dict):
+    """Negative sum of squared second differences over all 2H measured/predicted states."""
+    past, future = rollout_output['measured_history_emb'], rollout_output['future_emb']
+    if (not torch.is_tensor(past) or not torch.is_tensor(future)
+            or past.ndim != 3 or future.ndim != 4 or min(future.shape) < 1
+            or past.shape != (future.shape[0], future.shape[2], future.shape[3])
+            or past.shape[1] < 2 or not past.is_floating_point()
+            or past.dtype != future.dtype or past.device != future.device):
+        raise ValueError("Expected matching floating latents (B,H,D), (B,K,H,D) with H >= 2")
+    if not torch.isfinite(past).all() or not torch.isfinite(future).all():
+        raise ValueError("Smoothness latents must be finite")
+    # The past-only terms are common to every candidate, including the H=2 empty sum.
+    past_cost = past.diff(n=2, dim=1).square().sum(dim=(1, 2))
+    tail = past[:, None, -2:].expand(-1, future.shape[1], -1, -1)
+    joined = torch.cat((tail, future), dim=2)
+    cost = past_cost[:, None] + joined.diff(n=2, dim=2).square().sum(dim=(2, 3))
+    if not torch.isfinite(cost).all():
+        raise ValueError("Smoothness cost must be finite")
+    return -cost
+
+
+def gpc_scoring_options(config, model):
+    mode = config.get('goal_mode', 'final_goal')
+    if mode == 'latent_smoothness':
+        return dict(goal_mode=mode, smoothness_horizon=config.get('smoothness_horizon', 3))
+    return dict(goal_mode=mode, reward_fn=LatentGoalReward(
+        model, config.get('lambda_prop', 1.0), lambda_overhead=config.get('lambda_overhead', 1.0),
+        lambda_wrist=config.get('lambda_wrist', 1.0)))
+
+
 def latent_reward_metadata(policy):
+    if getattr(policy, 'goal_mode', None) == 'latent_smoothness':
+        return dict(smoothness_horizon=policy.smoothness_horizon,
+                    reward='negative sum of squared second differences',
+                    latent_weighting='unit weight for every latent dimension; modality lambdas unused')
     reward = policy.reward_fn
     return dict(lambda_prop=getattr(reward, 'lambda_prop', 1.0),
                 lambda_overhead=getattr(reward, 'lambda_overhead', 1.0),

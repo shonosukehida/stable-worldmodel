@@ -877,6 +877,7 @@ class GPCPolicy(BasePolicy):
         action_policy=None,
         execute_first_candidate: bool = False,
         goal_mode: str = "final_goal",
+        smoothness_horizon: int = 3,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -901,9 +902,9 @@ class GPCPolicy(BasePolicy):
 
         self.num_candidates = num_candidates
         self.execute_first_candidate = execute_first_candidate
-        if goal_mode not in ("final_goal", "current_observation"):
+        if goal_mode not in ("final_goal", "current_observation", "latent_smoothness"):
             raise ValueError(
-                f"goal_mode must be 'final_goal' or 'current_observation', got {goal_mode!r}"
+                f"goal_mode must be 'final_goal', 'current_observation' or 'latent_smoothness', got {goal_mode!r}"
             )
         self.goal_mode = goal_mode
         self.best_idx = None
@@ -913,6 +914,12 @@ class GPCPolicy(BasePolicy):
             action_horizon = diffusion_policy.action_horizon
 
         self.action_horizon = action_horizon
+        if goal_mode == "latent_smoothness":
+            from stable_worldmodel.reward import latent_smoothness_reward
+            if type(smoothness_horizon) is not int or not 2 <= smoothness_horizon <= action_horizon:
+                raise ValueError(f"smoothness_horizon must be an integer in [2, {action_horizon}]")
+            self.smoothness_horizon = smoothness_horizon
+            self.reward_fn = latent_smoothness_reward
         
         
         #LeWM用統計
@@ -947,7 +954,9 @@ class GPCPolicy(BasePolicy):
                     (B, K, T_pred, latent_dim)
         """
 
-        if self.goal_mode == "current_observation":
+        if self.goal_mode == "latent_smoothness":
+            wm_info = {k: info_dict[k] for k in ("pixels", "wrist_pixels", "proprio")}
+        elif self.goal_mode == "current_observation":
             wm_info = {
                 k: v for k, v in info_dict.items() if k != "goal" and not k.startswith("goal_")
             }
@@ -973,6 +982,10 @@ class GPCPolicy(BasePolicy):
                 wm_info[key] = value.to(device)
 
         action_sequences = action_sequences.to(device)
+
+        if self.goal_mode == "latent_smoothness":
+            from stable_worldmodel.smoothness import smoothness_rollout
+            return smoothness_rollout(self, info_dict, wm_info, action_sequences)
 
         if self.goal_mode == "final_goal":
             goal_emb = self.encode_goal(info_dict)
@@ -1121,6 +1134,8 @@ class GPCPolicy(BasePolicy):
         # Keep evaluation and execution indices separate without a CUDA host sync.
         self.best_idx = best_idx.detach().clone()
         self.selected_candidate_index = selected_candidate_index.detach().clone()
+        if self.goal_mode == "latent_smoothness":
+            self.smoothness_cost = -rewards.detach()
 
         batch_idx = torch.arange(
             B,
