@@ -66,8 +66,7 @@ class MeasuredHistory:
         return measured
 
 
-@torch.no_grad()
-def smoothness_rollout(policy, observation, wm_info, actions):
+def differentiable_smoothness_rollout(policy, observation, wm_info, actions):
     """LeWM retains its L encoded input states and appends T-L+1 predictions."""
     history = observation.get('smoothness_history')
     h = policy.smoothness_horizon
@@ -89,3 +88,6 @@ def smoothness_rollout(policy, observation, wm_info, actions):
     output['measured_history_emb'] = history.encode(policy, observation, current)
     output['future_emb'] = pred[:, :, initial:initial+h]
     return output
+
+
+smoothness_rollout = torch.no_grad()(differentiable_smoothness_rollout)

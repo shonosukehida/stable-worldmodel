@@ -862,7 +862,7 @@ class GPCPolicy(BasePolicy):
     3. reward_fn evaluates the predicted trajectories.
     4. Select the highest-reward candidate, or candidate 0 for latency ablation.
 
-    GPC-OPT is not implemented here.
+    Optional GPC-OPT refines every proposal before the final evaluation.
     """
 
     def __init__(
@@ -878,6 +878,8 @@ class GPCPolicy(BasePolicy):
         execute_first_candidate: bool = False,
         goal_mode: str = "final_goal",
         smoothness_horizon: int = 3,
+        rank=None,
+        opt=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -900,7 +902,20 @@ class GPCPolicy(BasePolicy):
         # ) -> Tensor of shape (B, K)
         self.reward_fn = reward_fn
 
-        self.num_candidates = num_candidates
+        from stable_worldmodel.gpc_opt import GradientDescent
+        opt_options = dict(opt or {})
+        enabled = opt_options.pop("enabled", False)
+        self.rank_enabled = (rank or {}).get("enabled", True)
+        if type(enabled) is not bool or type(self.rank_enabled) is not bool:
+            raise ValueError("rank.enabled and opt.enabled must be booleans")
+        optimizer = GradientDescent(**opt_options)
+        self.optimizer = optimizer if enabled else None
+        if enabled:
+            dp_process = getattr(diffusion_policy, "process", {})
+            if "action_joint" in dp_process and not {"action_cartesian", "action"}.intersection(dp_process):
+                raise ValueError("GPC-OPT requires Cartesian DP actions")
+        self.opt_trace = None
+        self.num_candidates = num_candidates if self.rank_enabled else 1
         self.execute_first_candidate = execute_first_candidate
         if goal_mode not in ("final_goal", "current_observation", "latent_smoothness"):
             raise ValueError(
@@ -922,6 +937,10 @@ class GPCPolicy(BasePolicy):
             self.reward_fn = latent_smoothness_reward
         
         
+        if self.optimizer and goal_mode == "latent_smoothness":
+            from stable_worldmodel.reward import differentiable_smoothness_reward
+            self.reward_fn = differentiable_smoothness_reward
+
         #LeWM用統計
         self.process = process or {}
         self.transform = transform or {}
@@ -984,7 +1003,9 @@ class GPCPolicy(BasePolicy):
         action_sequences = action_sequences.to(device)
 
         if self.goal_mode == "latent_smoothness":
-            from stable_worldmodel.smoothness import smoothness_rollout
+            from stable_worldmodel.smoothness import smoothness_rollout, differentiable_smoothness_rollout
+            if self.optimizer is not None and torch.is_grad_enabled():
+                return differentiable_smoothness_rollout(self, info_dict, wm_info, action_sequences)
             return smoothness_rollout(self, info_dict, wm_info, action_sequences)
 
         if self.goal_mode == "final_goal":
@@ -1085,9 +1106,23 @@ class GPCPolicy(BasePolicy):
         # 3. Normalize for World Model
         # --------------------------------------------------
 
-        wm_actions = self.normalize_action_for_world_model(
-            candidate_actions
-        )
+        if self.optimizer is None and not self.rank_enabled:
+            self.best_idx = self.selected_candidate_index = torch.zeros(
+                B, dtype=torch.long, device=candidate_actions.device)
+            return candidate_actions[:, 0].detach().cpu().numpy()
+
+        if self.optimizer is None:
+            wm_actions = self.normalize_action_for_world_model(candidate_actions)
+        else:
+            if self.world_model.training:
+                raise ValueError("GPC-OPT requires the world model in eval mode")
+
+            def cost(actions):
+                normalized = self.normalize_action_for_optimization(actions)
+                return -self.reward_fn(self.rollout(info_dict, normalized), info_dict)
+
+            candidate_actions, self.opt_trace = self.optimizer.optimize(candidate_actions, cost)
+            wm_actions = self.normalize_action_for_optimization(candidate_actions)
 
         # --------------------------------------------------
         # 4. World Model rollout
@@ -1122,6 +1157,9 @@ class GPCPolicy(BasePolicy):
         # --------------------------------------------------
         # 6. Select best candidate
         # --------------------------------------------------
+
+        if self.optimizer is not None and not torch.isfinite(rewards).all():
+            raise ValueError("GPC-OPT encountered non-finite final rewards")
 
         best_idx = torch.argmax(
             rewards,
@@ -1230,6 +1268,15 @@ class GPCPolicy(BasePolicy):
 
         return goal_output["emb"]
 
+
+    def normalize_action_for_optimization(self, actions):
+        for key in ("action_cartesian", "action"):
+            if key in self.process:
+                processor = self.process[key]
+                if not callable(getattr(processor, "transform_tensor", None)):
+                    raise TypeError(f"GPC-OPT requires an explicit transform_tensor for {type(processor).__name__}")
+                return processor.transform_tensor(actions)
+        raise KeyError("GPC-OPT requires a Cartesian action processor for the world model")
 
     def normalize_action_for_world_model(self, action_sequences: torch.Tensor,) -> torch.Tensor:
         shape = action_sequences.shape

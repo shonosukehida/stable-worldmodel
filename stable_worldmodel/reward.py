@@ -128,8 +128,7 @@ class LatentGoalReward:
             overhead_dim=self.overhead_dim)
 
 
-@torch.no_grad()
-def latent_smoothness_reward(rollout_output, info_dict):
+def differentiable_smoothness_reward(rollout_output, info_dict):
     """Negative sum of squared second differences over all 2H measured/predicted states."""
     past, future = rollout_output['measured_history_emb'], rollout_output['future_emb']
     if (not torch.is_tensor(past) or not torch.is_tensor(future)
@@ -150,11 +149,15 @@ def latent_smoothness_reward(rollout_output, info_dict):
     return -cost
 
 
+latent_smoothness_reward = torch.no_grad()(differentiable_smoothness_reward)
+
+
 def gpc_scoring_options(config, model):
+    options = {key: config[key] for key in ("rank", "opt") if key in config}
     mode = config.get('goal_mode', 'final_goal')
     if mode == 'latent_smoothness':
-        return dict(goal_mode=mode, smoothness_horizon=config.get('smoothness_horizon', 3))
-    return dict(goal_mode=mode, reward_fn=LatentGoalReward(
+        return dict(**options, goal_mode=mode, smoothness_horizon=config.get('smoothness_horizon', 3))
+    return dict(**options, goal_mode=mode, reward_fn=LatentGoalReward(
         model, config.get('lambda_prop', 1.0), lambda_overhead=config.get('lambda_overhead', 1.0),
         lambda_wrist=config.get('lambda_wrist', 1.0)))
 
