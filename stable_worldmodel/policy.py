@@ -880,6 +880,7 @@ class GPCPolicy(BasePolicy):
         smoothness_horizon: int = 3,
         rank=None,
         opt=None,
+        subgoal_checkpoint=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -917,9 +918,9 @@ class GPCPolicy(BasePolicy):
         self.opt_trace = None
         self.num_candidates = num_candidates if self.rank_enabled else 1
         self.execute_first_candidate = execute_first_candidate
-        if goal_mode not in ("final_goal", "current_observation", "latent_smoothness"):
+        if goal_mode not in ("final_goal", "current_observation", "latent_smoothness", "subgoal"):
             raise ValueError(
-                f"goal_mode must be 'final_goal', 'current_observation' or 'latent_smoothness', got {goal_mode!r}"
+                f"goal_mode must be 'final_goal', 'current_observation', 'latent_smoothness' or 'subgoal', got {goal_mode!r}"
             )
         self.goal_mode = goal_mode
         self.best_idx = None
@@ -929,6 +930,14 @@ class GPCPolicy(BasePolicy):
             action_horizon = diffusion_policy.action_horizon
 
         self.action_horizon = action_horizon
+        if goal_mode == "subgoal":
+            from stable_worldmodel.reward import LatentGoalReward
+            from stable_worldmodel.subgoal import SubgoalMLP
+            if not self.rank_enabled or self.execute_first_candidate:
+                raise ValueError("subgoal requires ranked execution of the minimum-cost candidate")
+            self.reward_fn = LatentGoalReward(world_model)
+            self.subgoal_network = SubgoalMLP.load(
+                subgoal_checkpoint, self.reward_fn.latent_dim, next(world_model.parameters()).device)
         if goal_mode == "latent_smoothness":
             from stable_worldmodel.reward import latent_smoothness_reward
             if type(smoothness_horizon) is not int or not 2 <= smoothness_horizon <= action_horizon:
@@ -979,6 +988,10 @@ class GPCPolicy(BasePolicy):
             wm_info = {
                 k: v for k, v in info_dict.items() if k != "goal" and not k.startswith("goal_")
             }
+        elif self.goal_mode == "subgoal":
+            # All T actions must advance the latest measurement, including when
+            # the proposal policy receives a longer camera history.
+            wm_info = {k: info_dict[k][:, -1:] for k in ("pixels", "wrist_pixels", "proprio")}
         else:
             wm_info = dict(info_dict)
         wm_info = self._prepare_info(wm_info)
@@ -1014,6 +1027,9 @@ class GPCPolicy(BasePolicy):
             # expand above repeats the same measured history for every candidate.
             current = {k: wm_info[k][:, 0] for k in ("pixels", "wrist_pixels", "proprio")}
             goal_emb = self.world_model.encode(current)["emb"][:, -1:]
+            if self.goal_mode == "subgoal":
+                final_goal = self.encode_goal(info_dict)[:, -1:]
+                goal_emb = self.subgoal_network(goal_emb, final_goal, T)
 
         rollout_output = self.world_model.rollout(wm_info, action_sequences,)
         if self.goal_mode == "current_observation" and goal_emb.shape != (
@@ -1021,7 +1037,10 @@ class GPCPolicy(BasePolicy):
         ):
             raise ValueError("Expected a current observation latent (B,1,D) matching the WM prediction")
 
-        # The reward API calls the shared comparison target "goal_emb" in both modes.
+        if self.goal_mode == "subgoal" and goal_emb.shape != (B, 1, rollout_output["predicted_emb"].shape[-1]):
+            raise ValueError("Expected a subgoal latent (B,1,D) matching the WM prediction")
+
+        # The reward API calls the shared comparison target "goal_emb".
         rollout_output["goal_emb"] = goal_emb
 
         return rollout_output

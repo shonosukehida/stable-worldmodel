@@ -155,6 +155,8 @@ latent_smoothness_reward = torch.no_grad()(differentiable_smoothness_reward)
 def gpc_scoring_options(config, model):
     options = {key: config[key] for key in ("rank", "opt") if key in config}
     mode = config.get('goal_mode', 'final_goal')
+    if mode == 'subgoal':
+        return dict(**options, goal_mode=mode, subgoal_checkpoint=config.get('subgoal_checkpoint'))
     if mode == 'latent_smoothness':
         return dict(**options, goal_mode=mode, smoothness_horizon=config.get('smoothness_horizon', 3))
     return dict(**options, goal_mode=mode, reward_fn=LatentGoalReward(
