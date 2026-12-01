@@ -867,6 +867,7 @@ class GPCPolicy(BasePolicy):
         rank=None,
         opt=None,
         subgoal_checkpoint=None,
+        sequential_goals=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -904,9 +905,9 @@ class GPCPolicy(BasePolicy):
         self.opt_trace = None
         self.num_candidates = num_candidates if self.rank_enabled else 1
         self.execute_first_candidate = execute_first_candidate
-        if goal_mode not in ("final_goal", "current_observation", "latent_smoothness", "subgoal"):
+        if goal_mode not in ("final_goal", "current_observation", "latent_smoothness", "subgoal", "sequential_goals"):
             raise ValueError(
-                f"goal_mode must be 'final_goal', 'current_observation', 'latent_smoothness' or 'subgoal', got {goal_mode!r}"
+                f"goal_mode must be 'final_goal', 'current_observation', 'latent_smoothness' or 'subgoal' or 'sequential_goals', got {goal_mode!r}"
             )
         self.goal_mode = goal_mode
         self.best_idx = None
@@ -916,6 +917,12 @@ class GPCPolicy(BasePolicy):
             action_horizon = diffusion_policy.action_horizon
 
         self.action_horizon = action_horizon
+        if goal_mode == "sequential_goals":
+            from stable_worldmodel.sequential_goals import SequentialGoals
+            if not self.rank_enabled and self.optimizer is None:
+                raise ValueError("sequential_goals requires rank or opt")
+            self.sequential = SequentialGoals(world_model, sequential_goals)
+            self.reward_fn = self.sequential.score
         if goal_mode == "subgoal":
             from stable_worldmodel.reward import LatentGoalReward
             from stable_worldmodel.subgoal import SubgoalMLP
@@ -968,7 +975,7 @@ class GPCPolicy(BasePolicy):
                     (B, K, T_pred, latent_dim)
         """
 
-        if self.goal_mode == "latent_smoothness":
+        if self.goal_mode in ("latent_smoothness", "sequential_goals"):
             wm_info = {k: info_dict[k] for k in ("pixels", "wrist_pixels", "proprio")}
         elif self.goal_mode == "current_observation":
             wm_info = {
@@ -1009,6 +1016,8 @@ class GPCPolicy(BasePolicy):
 
         if self.goal_mode == "final_goal":
             goal_emb = self.encode_goal(info_dict)
+        elif self.goal_mode == "sequential_goals":
+            goal_emb = self.sequential.targets[self.sequential.stage]
         else:
             # expand above repeats the same measured history for every candidate.
             current = {k: wm_info[k][:, 0] for k in ("pixels", "wrist_pixels", "proprio")}
@@ -1053,6 +1062,9 @@ class GPCPolicy(BasePolicy):
         # --------------------------------------------------
         # 0. Diffusion Policy observation
         # --------------------------------------------------
+
+        if self.goal_mode == "sequential_goals":
+            self.sequential.observe(self, info_dict)
 
         dp_info_dict = kwargs.get(
             "dp_info_dict",
@@ -1177,6 +1189,8 @@ class GPCPolicy(BasePolicy):
         # Keep evaluation and execution indices separate without a CUDA host sync.
         self.best_idx = best_idx.detach().clone()
         self.selected_candidate_index = selected_candidate_index.detach().clone()
+        if self.goal_mode == "sequential_goals":
+            self.sequential.record_costs(rollout_output, rewards)
         if self.goal_mode == "latent_smoothness":
             self.smoothness_cost = -rewards.detach()
 

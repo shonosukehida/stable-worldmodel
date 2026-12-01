@@ -155,6 +155,8 @@ latent_smoothness_reward = torch.no_grad()(differentiable_smoothness_reward)
 def gpc_scoring_options(config, model):
     options = {key: config[key] for key in ("rank", "opt") if key in config}
     mode = config.get('goal_mode', 'final_goal')
+    if mode == 'sequential_goals':
+        return dict(**options, goal_mode=mode, sequential_goals=config['sequential_goals'])
     if mode == 'subgoal':
         return dict(**options, goal_mode=mode, subgoal_checkpoint=config.get('subgoal_checkpoint'))
     if mode == 'latent_smoothness':
@@ -169,6 +171,8 @@ def latent_reward_metadata(policy):
         return dict(smoothness_horizon=policy.smoothness_horizon,
                     reward='negative sum of squared second differences',
                     latent_weighting='unit weight for every latent dimension; modality lambdas unused')
+    if getattr(policy, 'goal_mode', None) == 'sequential_goals':
+        return dict(reward='stage-specific negative weighted terminal squared L2')
     reward = policy.reward_fn
     return dict(lambda_prop=getattr(reward, 'lambda_prop', 1.0),
                 lambda_overhead=getattr(reward, 'lambda_overhead', 1.0),
