@@ -336,6 +336,8 @@ class FeedForwardPolicy(BasePolicy):
 
 
 class DiffusionPolicy(BasePolicy):
+    use_proprio = False
+
     def __init__(
         self,
         model,
@@ -349,11 +351,33 @@ class DiffusionPolicy(BasePolicy):
         process=None,
         transform=None,
         wrist_obs_encoder=None,
+        use_proprio=False,
+        proprio_dim=8,
+        proprio_mean=None,
+        proprio_std=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
 
         self.type = "diffusion"
+        if type(use_proprio) is not bool:
+            raise ValueError("use_proprio must be boolean")
+        if use_proprio:
+            if type(proprio_dim) is not int or proprio_dim < 1:
+                raise ValueError("proprio_dim must be a positive integer")
+            if wrist_obs_encoder is None:
+                raise ValueError("Proprio-DP requires a wrist observation encoder")
+            self.use_proprio = True
+            self.proprio_dim = proprio_dim
+            for name, value in (("proprio_mean", proprio_mean), ("proprio_std", proprio_std)):
+                if value is None:
+                    raise ValueError(f"Proprio-DP requires {name}")
+                stat = torch.as_tensor(value, dtype=torch.float32).detach().clone()
+                if stat.shape != (proprio_dim,) or not torch.isfinite(stat).all():
+                    raise ValueError(f"{name} must be a finite vector of length {proprio_dim}")
+                if name == "proprio_std" and not (stat > 0).all():
+                    raise ValueError("proprio_std must be positive")
+                setattr(self, name, stat)
 
         self.model = model
         self.obs_encoder = obs_encoder
@@ -722,8 +746,27 @@ class DiffusionPolicy(BasePolicy):
 
 
     def _encode_observation_info(self, info):
-        """Observation hook; the legacy image encoding path is unchanged."""
+        if self.use_proprio:
+            return self._encode_observation_with_proprio(info)
         return self._encode_observation(pixels=info["pixels"], wrist_pixels=info.get("wrist_pixels"))
+
+    def _encode_observation_with_proprio(self, info):
+        if "proprio" not in info:
+            raise KeyError("Proprio-DP requires raw proprio observation history")
+        pixels = info["pixels"]
+        batch, steps = pixels.shape[:2]
+        state = torch.as_tensor(info["proprio"], device=self.device, dtype=self.dtype)
+        if steps != self.obs_horizon or state.shape != (batch, steps, self.proprio_dim):
+            raise ValueError(
+                f"Expected aligned images and proprio (B, {self.obs_horizon}, {self.proprio_dim}), "
+                f"got image history {tuple(pixels.shape[:2])} and proprio {tuple(state.shape)}"
+            )
+        state = (state - self.proprio_mean.to(state)) / self.proprio_std.to(state)
+        if not torch.isfinite(state).all():
+            raise ValueError("Non-finite proprio after normalization (NaN/Inf)")
+        images, _, _ = self._encode_observation(pixels, info.get("wrist_pixels"))
+        features = torch.cat((images.reshape(batch, steps, -1), state), dim=-1)
+        return features.flatten(1), batch, steps
 
     def _encode_observation(
         self,
