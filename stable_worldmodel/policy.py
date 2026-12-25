@@ -971,7 +971,8 @@ class GPCPolicy(BasePolicy):
             from stable_worldmodel.subgoal import SubgoalMLP
             if not self.rank_enabled or self.execute_first_candidate:
                 raise ValueError("subgoal requires ranked execution of the minimum-cost candidate")
-            self.reward_fn = LatentGoalReward(world_model)
+            if not isinstance(self.reward_fn, LatentGoalReward):
+                self.reward_fn = LatentGoalReward(world_model)
             self.subgoal_network = SubgoalMLP.load(
                 subgoal_checkpoint, self.reward_fn.latent_dim, next(world_model.parameters()).device)
         if goal_mode == "latent_smoothness":

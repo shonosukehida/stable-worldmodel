@@ -157,10 +157,10 @@ def gpc_scoring_options(config, model):
     mode = config.get('goal_mode', 'final_goal')
     if mode == 'sequential_goals':
         return dict(**options, goal_mode=mode, sequential_goals=config['sequential_goals'])
-    if mode == 'subgoal':
-        return dict(**options, goal_mode=mode, subgoal_checkpoint=config.get('subgoal_checkpoint'))
     if mode == 'latent_smoothness':
         return dict(**options, goal_mode=mode, smoothness_horizon=config.get('smoothness_horizon', 3))
+    if mode == 'subgoal':
+        options['subgoal_checkpoint'] = config.get('subgoal_checkpoint')
     return dict(**options, goal_mode=mode, reward_fn=LatentGoalReward(
         model, config.get('lambda_prop', 1.0), lambda_overhead=config.get('lambda_overhead', 1.0),
         lambda_wrist=config.get('lambda_wrist', 1.0)))
